@@ -1,5 +1,5 @@
 
-import React, { useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Server,
   Activity,
@@ -12,110 +12,214 @@ import {
   CheckCircle2,
   AlertTriangle,
   XCircle,
-  HardDrive,
   Clock3,
-  ArrowUpRight,
-  Wifi,
   Filter,
   Layers,
 } from "lucide-react";
 
 import "./Cluster.css";
 
-// Sample preview data.
-// Replace this array with actual backend API data during integration.
-const initialNodes = [
-  {
-    id: "DMG-NODE-001",
-    name: "Memory Node 01",
-    host: "192.168.1.101",
-    region: "Primary Region",
-    status: "Healthy",
-    cpu: 34,
-    memory: 72,
-    storage: 45,
-    latency: 12,
-    requests: 2480,
-    uptime: "12d 08h",
-    role: "Inference Worker",
-  },
-  {
-    id: "DMG-NODE-002",
-    name: "Memory Node 02",
-    host: "192.168.1.102",
-    region: "Primary Region",
-    status: "Healthy",
-    cpu: 48,
-    memory: 58,
-    storage: 62,
-    latency: 15,
-    requests: 1920,
-    uptime: "10d 14h",
-    role: "Memory Worker",
-  },
-  {
-    id: "DMG-NODE-003",
-    name: "Memory Node 03",
-    host: "192.168.1.103",
-    region: "Secondary Region",
-    status: "Healthy",
-    cpu: 62,
-    memory: 85,
-    storage: 76,
-    latency: 18,
-    requests: 3150,
-    uptime: "8d 06h",
-    role: "Inference Worker",
-  },
-  {
-    id: "DMG-NODE-004",
-    name: "Memory Node 04",
-    host: "192.168.1.104",
-    region: "Secondary Region",
-    status: "Warning",
-    cpu: 78,
-    memory: 91,
-    storage: 83,
-    latency: 31,
-    requests: 1240,
-    uptime: "6d 11h",
-    role: "Memory Worker",
-  },
-  {
-    id: "DMG-NODE-005",
-    name: "Memory Node 05",
-    host: "192.168.1.105",
-    region: "Primary Region",
-    status: "Healthy",
-    cpu: 29,
-    memory: 46,
-    storage: 38,
-    latency: 10,
-    requests: 2860,
-    uptime: "15d 03h",
-    role: "Inference Worker",
-  },
-  {
-    id: "DMG-NODE-006",
-    name: "Memory Node 06",
-    host: "192.168.1.106",
-    region: "Secondary Region",
-    status: "Offline",
-    cpu: 0,
-    memory: 0,
-    storage: 52,
-    latency: 0,
-    requests: 0,
-    uptime: "--",
-    role: "Memory Worker",
-  },
-];
+const API_BASE_URL = (
+  import.meta.env.VITE_API_BASE_URL || "http://127.0.0.1:8000"
+).replace(/\/$/, "");
+
+const REFRESH_INTERVAL = 10000;
+
+const ENDPOINTS = {
+  health: "/api/v1/health",
+  nodes: "/api/monitoring/nodes",
+  resources: "/api/monitoring/resources",
+  performance: "/api/monitoring/performance",
+  metrics: "/api/monitoring/metrics",
+};
+
+async function apiRequest(path, signal) {
+  const response = await fetch(`${API_BASE_URL}${path}`, {
+    method: "GET",
+    headers: {
+      Accept: "application/json",
+    },
+    signal,
+  });
+
+  if (!response.ok) {
+    throw new Error(`${path} returned HTTP ${response.status}`);
+  }
+
+  return response.json();
+}
+
+function unwrap(payload) {
+  return payload?.data ?? payload?.result ?? payload;
+}
+
+function firstValue(object, keys, fallback = null) {
+  if (!object || typeof object !== "object") return fallback;
+
+  for (const key of keys) {
+    const value = object[key];
+
+    if (value !== undefined && value !== null) {
+      return value;
+    }
+  }
+
+  return fallback;
+}
+
+function numeric(value, fallback = 0) {
+  const result = Number(value);
+  return Number.isFinite(result) ? result : fallback;
+}
+
+function formatUptime(seconds) {
+  const total = Math.max(0, Math.floor(numeric(seconds)));
+
+  const days = Math.floor(total / 86400);
+  const hours = Math.floor((total % 86400) / 3600);
+
+  if (days > 0) return `${days}d ${hours}h`;
+
+  const minutes = Math.floor((total % 3600) / 60);
+  return `${hours}h ${minutes}m`;
+}
+
+function normalizeStatus(status, cpu, memory) {
+  const value = String(status || "").toLowerCase();
+
+  if (
+    ["offline", "disconnected", "stopped", "inactive", "dead"].includes(value)
+  ) {
+    return "Offline";
+  }
+
+  if (
+    ["warning", "degraded", "unhealthy", "critical", "error"].includes(value)
+  ) {
+    return "Warning";
+  }
+
+  if (cpu >= 90 || memory >= 90) return "Warning";
+
+  if (
+    ["healthy", "online", "active", "running", "ready"].includes(value)
+  ) {
+    return "Healthy";
+  }
+
+  return "Unknown";
+}
+
+function normalizeNode(node, index) {
+  const cpu = numeric(
+    firstValue(node, ["cpu_percent", "cpu_usage", "cpu", "cpu_utilization"])
+  );
+
+  const memory = numeric(
+    firstValue(node, [
+      "memory_percent",
+      "memory_usage",
+      "memory",
+      "memory_utilization",
+    ])
+  );
+
+  const storage = numeric(
+    firstValue(node, [
+      "storage_percent",
+      "disk_percent",
+      "storage_usage",
+      "disk_usage",
+      "storage",
+    ])
+  );
+
+  const latency = numeric(
+    firstValue(node, [
+      "latency_ms",
+      "average_latency",
+      "latency",
+      "inference_latency",
+    ])
+  );
+
+  const requests = numeric(
+    firstValue(node, [
+      "requests_processed",
+      "total_requests",
+      "request_count",
+      "requests",
+    ])
+  );
+
+  const id = String(
+    firstValue(node, ["worker_id", "node_id", "id", "worker_name"], `NODE-${index + 1}`)
+  );
+
+  const uptimeSeconds = firstValue(node, [
+    "uptime_seconds",
+    "uptime",
+  ]);
+
+  const uptime = typeof uptimeSeconds === "number"
+    ? formatUptime(uptimeSeconds)
+    : String(uptimeSeconds ?? "--");
+
+  return {
+    id,
+    name: String(
+      firstValue(node, ["name", "worker_name", "node_name"], `Worker ${index + 1}`)
+    ),
+    host: String(
+      firstValue(node, ["host", "ip_address", "ip", "address"], "--")
+    ),
+    region: String(
+      firstValue(node, ["region", "location", "zone"], "--")
+    ),
+    status: normalizeStatus(
+      firstValue(node, ["status", "state", "health"]),
+      cpu,
+      memory
+    ),
+    cpu,
+    memory,
+    storage,
+    latency,
+    requests,
+    uptime,
+    role: String(
+      firstValue(node, ["role", "worker_type", "type"], "Distributed Worker")
+    ),
+  };
+}
+
+function extractNodes(payload) {
+  const data = unwrap(payload);
+
+  if (Array.isArray(data)) return data;
+
+  const candidates = [
+    data?.nodes,
+    data?.workers,
+    data?.cluster?.nodes,
+    data?.cluster?.workers,
+    data?.worker_nodes,
+  ];
+
+  return candidates.find(Array.isArray) || [];
+}
+
+function extractNumber(payload, keys, fallback = null) {
+  const data = unwrap(payload);
+  return numeric(firstValue(data, keys, fallback), fallback ?? 0);
+}
 
 function StatusBadge({ status }) {
   const icons = {
     Healthy: CheckCircle2,
     Warning: AlertTriangle,
     Offline: XCircle,
+    Unknown: AlertTriangle,
   };
 
   const Icon = icons[status] || AlertTriangle;
@@ -129,25 +233,24 @@ function StatusBadge({ status }) {
 }
 
 function UsageBar({ value, type }) {
+  const safeValue = Math.min(100, Math.max(0, numeric(value)));
+
   let level = "normal";
 
-  if (value >= 85) {
-    level = "high";
-  } else if (value >= 70) {
-    level = "medium";
-  }
+  if (safeValue >= 85) level = "high";
+  else if (safeValue >= 70) level = "medium";
 
   return (
     <div className="usage-container">
       <div className="usage-label">
         <span>{type}</span>
-        <strong>{value}%</strong>
+        <strong>{safeValue.toFixed(1)}%</strong>
       </div>
 
       <div className="usage-track">
         <div
           className={`usage-fill ${level}`}
-          style={{ width: `${value}%` }}
+          style={{ width: `${safeValue}%` }}
         />
       </div>
     </div>
@@ -155,11 +258,89 @@ function UsageBar({ value, type }) {
 }
 
 function Cluster() {
-  const [nodes] = useState(initialNodes);
+  const [nodes, setNodes] = useState([]);
+  const [resources, setResources] = useState(null);
+  const [performance, setPerformance] = useState(null);
+
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState("All");
   const [selectedNode, setSelectedNode] = useState(null);
-  const [lastChecked, setLastChecked] = useState("Not checked yet");
+
+  const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [error, setError] = useState("");
+  const [connected, setConnected] = useState(false);
+  const [lastChecked, setLastChecked] = useState(null);
+
+  const [reloadKey, setReloadKey] = useState(0);
+
+  const loadClusterData = useCallback(async (signal) => {
+    setRefreshing(true);
+
+    try {
+      // Nodes are required. Other monitoring endpoints are optional.
+      const nodesPayload = await apiRequest(ENDPOINTS.nodes, signal);
+
+      const rawNodes = extractNodes(nodesPayload);
+      const normalizedNodes = rawNodes.map(normalizeNode);
+
+      const [resourceResult, performanceResult] = await Promise.allSettled([
+        apiRequest(ENDPOINTS.resources, signal),
+        apiRequest(ENDPOINTS.performance, signal),
+      ]);
+
+      if (signal.aborted) return;
+
+      setNodes(normalizedNodes);
+
+      setResources(
+        resourceResult.status === "fulfilled"
+          ? unwrap(resourceResult.value)
+          : null
+      );
+
+      setPerformance(
+        performanceResult.status === "fulfilled"
+          ? unwrap(performanceResult.value)
+          : null
+      );
+
+      setConnected(true);
+      setError("");
+      setLastChecked(new Date());
+    } catch (err) {
+      if (err.name === "AbortError") return;
+
+      console.error("Cluster API error:", err);
+
+      setConnected(false);
+      setError(err.message || "Unable to connect to the Python backend.");
+    } finally {
+      if (!signal.aborted) {
+        setLoading(false);
+        setRefreshing(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+
+    loadClusterData(controller.signal);
+
+    const interval = setInterval(() => {
+      loadClusterData(controller.signal);
+    }, REFRESH_INTERVAL);
+
+    return () => {
+      controller.abort();
+      clearInterval(interval);
+    };
+  }, [loadClusterData, reloadKey]);
+
+  const handleRefresh = () => {
+    setReloadKey((previous) => previous + 1);
+  };
 
   const healthyCount = nodes.filter(
     (node) => node.status === "Healthy"
@@ -173,12 +354,58 @@ function Cluster() {
     (node) => node.status === "Offline"
   ).length;
 
+  const average = (key) => {
+    const activeNodes = nodes.filter(
+      (node) => node.status !== "Offline"
+    );
+
+    if (!activeNodes.length) return 0;
+
+    return (
+      activeNodes.reduce((sum, node) => sum + node[key], 0) /
+      activeNodes.length
+    );
+  };
+
+  const resourceCpu = extractNumber(
+    resources,
+    ["cpu_percent", "cpu_usage", "cpu_utilization"],
+    null
+  );
+
+  const resourceMemory = extractNumber(
+    resources,
+    ["memory_percent", "memory_usage", "memory_utilization"],
+    null
+  );
+
+  const cpuUsage = resourceCpu ?? average("cpu");
+  const memoryUsage = resourceMemory ?? average("memory");
+
+  const totalRequests =
+    extractNumber(
+      performance,
+      ["total_requests", "requests_processed", "inference_requests"],
+      null
+    ) ??
+    nodes.reduce((sum, node) => sum + node.requests, 0);
+
+  const averageLatency =
+    extractNumber(
+      performance,
+      ["average_latency_ms", "avg_latency_ms", "average_latency"],
+      null
+    ) ??
+    average("latency");
+
   const filteredNodes = useMemo(() => {
+    const query = search.toLowerCase();
+
     return nodes.filter((node) => {
       const matchesSearch =
-        node.name.toLowerCase().includes(search.toLowerCase()) ||
-        node.id.toLowerCase().includes(search.toLowerCase()) ||
-        node.host.toLowerCase().includes(search.toLowerCase());
+        node.name.toLowerCase().includes(query) ||
+        node.id.toLowerCase().includes(query) ||
+        node.host.toLowerCase().includes(query);
 
       const matchesFilter =
         filter === "All" || node.status === filter;
@@ -187,14 +414,9 @@ function Cluster() {
     });
   }, [nodes, search, filter]);
 
-  const handleRefresh = () => {
-    setLastChecked(new Date().toLocaleTimeString());
-  };
-
   return (
     <div className="cluster-page">
 
-      {/* Header */}
       <div className="cluster-header">
         <div>
           <div className="cluster-breadcrumb">
@@ -211,44 +433,64 @@ function Cluster() {
 
         <div className="cluster-header-actions">
           <span className="cluster-preview-label">
-            Preview Data
+            {connected ? "Live Backend" : "Disconnected"}
           </span>
 
           <button
             className="cluster-refresh-button"
             onClick={handleRefresh}
             type="button"
+            disabled={refreshing}
           >
-            <RefreshCw size={16} />
-            Refresh
+            <RefreshCw
+              size={16}
+              className={refreshing ? "cluster-spinning" : ""}
+            />
+            {refreshing ? "Refreshing..." : "Refresh"}
           </button>
         </div>
       </div>
 
-      {/* Notice */}
       <div className="cluster-notice">
         <Activity size={17} />
+
         <div>
-          <strong>Cluster monitoring preview</strong>
+          <strong>
+            {connected ? "Python backend connected" : "Backend connection"}
+          </strong>
+
           <p>
-            These are sample node records. Live connectivity and
-            resource metrics will be connected to your backend.
+            {error
+              ? error
+              : connected
+                ? "Displaying live cluster information from your Distributed Memory Grid API."
+                : loading
+                  ? "Connecting to the Python backend..."
+                  : "Waiting for backend connection."}
           </p>
         </div>
       </div>
 
-      {/* Overview Cards */}
+      {loading && (
+        <div className="cluster-notice">
+          <RefreshCw size={17} className="cluster-spinning" />
+          <div>
+            <strong>Loading cluster information</strong>
+            <p>Fetching real worker and resource information.</p>
+          </div>
+        </div>
+      )}
+
       <div className="cluster-overview-grid">
 
         <div className="cluster-overview-card">
           <div className="cluster-card-icon blue">
             <Server size={21} />
           </div>
-
           <div className="cluster-card-info">
             <span>Total Nodes</span>
             <h2>{nodes.length}</h2>
-            <small>Registered nodes in preview</small>
+            <small>Registered backend nodes</small>
           </div>
         </div>
 
@@ -256,11 +498,10 @@ function Cluster() {
           <div className="cluster-card-icon green">
             <CheckCircle2 size={21} />
           </div>
-
           <div className="cluster-card-info">
             <span>Healthy Nodes</span>
             <h2>{healthyCount}</h2>
-            <small>Healthy sample records</small>
+            <small>Currently healthy</small>
           </div>
         </div>
 
@@ -268,7 +509,6 @@ function Cluster() {
           <div className="cluster-card-icon orange">
             <AlertTriangle size={21} />
           </div>
-
           <div className="cluster-card-info">
             <span>Warning Nodes</span>
             <h2>{warningCount}</h2>
@@ -280,16 +520,14 @@ function Cluster() {
           <div className="cluster-card-icon red">
             <XCircle size={21} />
           </div>
-
           <div className="cluster-card-info">
             <span>Offline Nodes</span>
             <h2>{offlineCount}</h2>
-            <small>Not available in preview</small>
+            <small>Currently unavailable</small>
           </div>
         </div>
       </div>
 
-      {/* Resource Summary */}
       <div className="cluster-resource-grid">
 
         <div className="cluster-resource-card">
@@ -300,22 +538,12 @@ function Cluster() {
             <span>Average CPU Usage</span>
           </div>
 
-          <h2>
-            {(
-              nodes.reduce((sum, node) => sum + node.cpu, 0) /
-              nodes.length
-            ).toFixed(1)}%
-          </h2>
+          <h2>{cpuUsage.toFixed(1)}%</h2>
 
           <div className="cluster-resource-track">
             <div
               className="cluster-resource-fill cpu"
-              style={{
-                width: `${
-                  nodes.reduce((sum, node) => sum + node.cpu, 0) /
-                  nodes.length
-                }%`,
-              }}
+              style={{ width: `${Math.min(100, cpuUsage)}%` }}
             />
           </div>
         </div>
@@ -328,22 +556,12 @@ function Cluster() {
             <span>Average Memory Usage</span>
           </div>
 
-          <h2>
-            {(
-              nodes.reduce((sum, node) => sum + node.memory, 0) /
-              nodes.length
-            ).toFixed(1)}%
-          </h2>
+          <h2>{memoryUsage.toFixed(1)}%</h2>
 
           <div className="cluster-resource-track">
             <div
               className="cluster-resource-fill memory"
-              style={{
-                width: `${
-                  nodes.reduce((sum, node) => sum + node.memory, 0) /
-                  nodes.length
-                }%`,
-              }}
+              style={{ width: `${Math.min(100, memoryUsage)}%` }}
             />
           </div>
         </div>
@@ -356,34 +574,28 @@ function Cluster() {
             <span>Total Requests</span>
           </div>
 
-          <h2>
-            {nodes
-              .reduce((sum, node) => sum + node.requests, 0)
-              .toLocaleString("en-IN")}
-          </h2>
-
-          <small>Sample processed requests</small>
+          <h2>{totalRequests.toLocaleString("en-IN")}</h2>
+          <small>Backend processed requests</small>
         </div>
       </div>
 
-      {/* Nodes Table */}
       <div className="cluster-main-panel">
 
         <div className="cluster-panel-header">
           <div>
             <h3>Registered Nodes</h3>
-            <p>
-              Detailed overview of distributed cluster workers.
-            </p>
+            <p>Detailed overview of distributed cluster workers.</p>
           </div>
 
           <div className="cluster-last-checked">
             <Clock3 size={14} />
-            Last UI refresh: {lastChecked}
+            Last checked:{" "}
+            {lastChecked
+              ? lastChecked.toLocaleTimeString()
+              : "Not available"}
           </div>
         </div>
 
-        {/* Toolbar */}
         <div className="cluster-toolbar">
 
           <div className="cluster-search">
@@ -408,11 +620,11 @@ function Cluster() {
               <option value="Healthy">Healthy</option>
               <option value="Warning">Warning</option>
               <option value="Offline">Offline</option>
+              <option value="Unknown">Unknown</option>
             </select>
           </div>
         </div>
 
-        {/* Table */}
         <div className="cluster-table-wrapper">
           <table className="cluster-table">
             <thead>
@@ -448,11 +660,11 @@ function Cluster() {
                   </td>
 
                   <td>
-                    <UsageBar value={node.cpu} type="" />
+                    <UsageBar value={node.cpu} />
                   </td>
 
                   <td>
-                    <UsageBar value={node.memory} type="" />
+                    <UsageBar value={node.memory} />
                   </td>
 
                   <td>
@@ -478,10 +690,12 @@ function Cluster() {
                 </tr>
               ))}
 
-              {filteredNodes.length === 0 && (
+              {!loading && filteredNodes.length === 0 && (
                 <tr>
                   <td colSpan="7" className="cluster-empty">
-                    No nodes found matching your search.
+                    {error
+                      ? "Unable to retrieve cluster nodes. Check your backend."
+                      : "No nodes found matching your search."}
                   </td>
                 </tr>
               )}
@@ -501,7 +715,16 @@ function Cluster() {
         </div>
       </div>
 
-      {/* Node Details Modal */}
+      <div className="cluster-resource-card" style={{ marginTop: 20 }}>
+        <div className="cluster-resource-heading">
+          <Activity size={19} />
+          <span>Inference Performance</span>
+        </div>
+
+        <h2>{averageLatency.toFixed(2)} ms</h2>
+        <small>Average inference latency from available metrics</small>
+      </div>
+
       {selectedNode && (
         <div
           className="cluster-modal-overlay"
@@ -579,7 +802,9 @@ function Cluster() {
 
                 <div>
                   <span>Processed Requests</span>
-                  <strong>{selectedNode.requests.toLocaleString("en-IN")}</strong>
+                  <strong>
+                    {selectedNode.requests.toLocaleString("en-IN")}
+                  </strong>
                 </div>
               </div>
             </div>
@@ -595,7 +820,6 @@ function Cluster() {
           </div>
         </div>
       )}
-
     </div>
   );
 }

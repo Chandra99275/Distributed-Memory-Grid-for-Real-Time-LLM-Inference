@@ -11,7 +11,7 @@
 
 ---
 
-## Overviewe
+## Overview
 
 **Distributed Memory Grid for Real-Time LLM Inference** is a distributed inference engine designed to overcome the memory limitations of traditional single-node Large Language Model (LLM) deployment systems.
 
